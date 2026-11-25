@@ -104,3 +104,50 @@ groups:
           summary: "LLM 首 token 延迟 P95 超过 3 秒"
           description: "用户感知的是首 token 而不是总耗时。超过 3 秒基本等于「点了没反应」。"
 
+      # --- AI 工具链（订单查询）---
+      # 注意：**不要**给「工具返回空」报警。用户新注册还没下单时工具就是空，
+      # 那是正常业务状态而不是故障。只有 error 才值得叫醒人——
+      # 空结果和失败的处置方式完全不同，混在一起会变成狼来了。
+
+      - alert: AiToolFailing
+        expr: |
+          sum(rate(tool_call_total{result="error"}[5m]))
+            / clamp_min(sum(rate(tool_call_total[5m])), 0.01) > 0.2
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AI 工具调用失败率超过 20%（{{ $labels.tool_name }}）"
+          description: "工具失败时客服会降级成「查询失败，请前往我的订单查看」，用户拿不到订单信息。先看数据库连通性与订单表。"
+        # 一个请求最多一次工具调用，所以这条实际是「5 分钟内超过 1 次/分钟在失败」
+
+      - alert: AiToolSlow
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(tool_call_duration_seconds_bucket[5m])) by (le, tool_name)
+          ) > 0.2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AI 工具执行 P95 超过 200ms（{{ $labels.tool_name }}）"
+          description: "直供模式下每个登录用户每轮都会查一次订单，正常情况下应为个位数毫秒。超过 200ms 说明订单表缺索引或出现慢查询，会直接吃掉 AI 的首 token 预算。"
+
+      - alert: AiToolSilent
+        # `or vector(0)` 不是随手加的：带 label 的 Counter 在**从未被 inc 过**时，
+        # /metrics 里只有 HELP/TYPE 行，没有任何时间序列。此时
+        # `sum(rate(tool_call_total[15m]))` 返回空向量而不是 0，
+        # 而「空 == 0」在 PromQL 里不成立，于是告警永远不响——
+        # 恰恰在本条最该响的场景（工具一次都没调用）下失效。
+        # 用 `or vector(0)` 把「没有序列」补成 0。
+        expr: |
+          ((sum(rate(tool_call_total[15m])) or vector(0)) == 0)
+            and (sum(rate(llm_time_to_first_token_seconds_count[15m])) > 0)
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AI 在正常回答，但工具一次都没被调用"
+          description: "登录用户的 AI 问答应当每轮都触发一次订单查询。完全没有调用说明 build_tools 返回了空列表（身份没传进去）或工具注册被破坏——表现为「AI 永远说不知道你的订单」，且不报任何错。"
+

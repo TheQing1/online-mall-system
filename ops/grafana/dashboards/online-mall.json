@@ -184,6 +184,54 @@
           "legendFormat": "降级 {{stage}}"
         }
       ]
+    },
+
+    {
+      "id": 20,
+      "type": "row",
+      "title": "AI 客服 · 工具链（订单查询）",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 33 },
+      "panels": []
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "工具调用结果分布：成功 / 无数据 / 失败",
+      "description": "三者的处置方式完全不同：ok 是正常；empty 说明用户确实没订单（或过滤条件太严），不是故障；error 才是真的查库挂了。混在一起就看不出该不该报警。",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 34 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (tool_name, result) (rate(tool_call_total[5m]))",
+          "legendFormat": "{{tool_name}} · {{result}}"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "工具执行耗时 P95（含查库与格式化）",
+      "description": "直供模式下每个登录用户每轮都会查一次订单。这个数字应当是个位数毫秒；一旦涨到几十毫秒，说明订单表缺索引或在慢查询。",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 34 },
+      "fieldConfig": {
+        "defaults": { "unit": "s" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum(rate(tool_call_duration_seconds_bucket[5m])) by (le, tool_name))",
+          "legendFormat": "{{tool_name}} P95"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.50, sum(rate(tool_call_duration_seconds_bucket[5m])) by (le, tool_name))",
+          "legendFormat": "{{tool_name}} P50"
+        }
+      ]
     }
   ]
 }

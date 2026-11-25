@@ -191,13 +191,103 @@ finally:
 
 ---
 
-## 八、改动清单
+## 八、埋点与监控
+
+指标、日志、面板、告警四层都落地了，并且**在真实运行时验证过一次**（不是只看代码）。
+
+### 8.1 结构化日志
+
+`ChatTrace` 新增 `tool_calls` / `tool_ms` / `tool_ok`，随每轮问答打进同一行 JSON。
+真实跑一轮的输出：
+
+```
+tool_calls = 'query_my_orders'
+tool_ms = 15.8
+tool_ok = True
+```
+
+> **为什么 `tool_calls` 存成逗号拼接的字符串而不是 list**：`JsonFormatter`
+> 只透传标量，list/dict 会被静默丢弃。这是本项目踩过的坑（「埋了点却看不到」），
+> 有 `test_tool_fields_survive_json_formatter` 守着。
+
+### 8.2 指标
+
+`tool_call_total{tool_name,result}` 与 `tool_call_duration_seconds{tool_name}`。
+真实运行后 `/metrics` 的实际输出确认落到了正确的 label 上：
+
+```
+tool_call_total{result="ok",tool_name="query_my_orders"} 1.0
+tool_call_duration_seconds_bucket{le="0.025",tool_name="query_my_orders"} 1.0
+```
+
+`result` 分三档：`ok` / `empty` / `error`。**三者的处置方式完全不同**——
+`empty` 是用户确实没订单（正常），`error` 才是故障。混成一个数字就永远查不出来。
+
+### 8.3 面板
+
+新增「AI 客服 · 工具链」一行两块：
+- 工具调用结果分布（ok / empty / error）
+- 工具耗时 P50/P95
+
+### 8.4 告警（三条）
+
+| 告警 | 条件 | 级别 |
+|---|---|---|
+| `AiToolFailing` | 工具失败率 > 20%，持续 10 分钟 | critical |
+| `AiToolSlow` | 工具耗时 P95 > 200ms，持续 15 分钟 | warning |
+| `AiToolSilent` | AI 在答，但工具 30 分钟内一次没调 | warning |
+
+**刻意不对「工具返回空」报警**：新用户还没下单时它就是空，那是正常状态。
+为它报警会变成狼来了，真故障反而被淹没。
+
+### 8.5 一个差点写成「永远不会响」的告警
+
+`AiToolSilent` 最初写成：
+
+```promql
+sum(rate(tool_call_total[15m])) == 0
+and sum(rate(llm_time_to_first_token_seconds_count[15m])) > 0
+```
+
+**这条永远不会触发。** 原因是带 label 的 Counter 在**从未被 `inc` 过**时，
+`/metrics` 里只有 `# HELP` / `# TYPE` 两行，**没有任何时间序列**。
+于是 `sum(rate(...))` 返回**空向量**而不是 `0`，而「空 == 0」在 PromQL 里不成立——
+这条告警恰恰在它唯一该响的场景（工具一次都没被调用）下失效。
+
+我用 `prometheus_client` 直接验证了这一点：
+
+```
+带 label 的 Counter 从未 inc 时，是否出现在 /metrics 输出里: True
+    # HELP probe_labelled_total test
+    # TYPE probe_labelled_total counter
+    （没有任何序列）
+```
+
+修法是 `or vector(0)`。这类失效最难发现——配置语法完全正确、Prometheus 不报错、
+面板上只是「没有数据」，而你以为有人在盯着。
+
+### 8.6 配置本身也有测试了
+
+`ops/` 下的 YAML/JSON 原本**没有任何运行时覆盖**，写错一个指标名不会有任何反馈。
+新增 `tests/test_monitoring_config.py` 8 条用例，包括：
+
+- 告警引用的每个指标必须真实存在于 `metrics.py`
+- 面板引用的每个指标同理
+- `AiToolSilent` 必须带 `or vector(0)` 兜底（变异验证：去掉会红）
+- 不允许对 `result="empty"` 报警
+- 面板 id 不重复
+
+---
+
+## 九、改动清单
 
 **新增**
 - `backend/app/ai/tools.py` — 工具层（身份闭包注入、只读、异常降级）
 - `backend/app/ai/tool_eval_dataset.py` — 问法数据集（含留出集）
 - `backend/tests/test_ai_tools.py` — 12 条组件用例
 - `backend/tests/test_tool_eval.py` — 6 条策略与注入用例
+- `backend/tests/test_tool_observability.py` — 4 条指标与日志用例
+- `backend/tests/test_monitoring_config.py` — 8 条监控配置用例
 - `backend/scripts/tool_probe.py` — 决策准确率探针
 - `backend/scripts/ttft_probe.py` — ttft 对比探针
 - `backend/scripts/answer_probe.py` — 端到端回答验证
@@ -209,13 +299,18 @@ finally:
 - `backend/app/api/ai_chat.py` — `_StreamUser` 身份传递
 - `backend/app/core/config.py` — `rag_tool_mode`
 - `backend/app/core/metrics.py` — `tool_call_total`、`tool_call_duration_seconds`
+- `ops/grafana/dashboards/online-mall.json` — 工具链面板（id 20-22）
+- `ops/prometheus/alerts.yml` — 三条工具告警
 
 ---
 
-## 九、下一步
+## 十、下一步
 
 1. **工具数量增长时重估**：现在是「有工具就全查」，3 个以上工具时这个策略会失效
    （不可能把所有工具结果都塞进 prompt），届时必须回到模型决策，且要重新量延迟。
-2. **Phase 4 埋点落地**：指标已加，Grafana 面板与告警未配。
-3. **`_should_consider_tools` 应删除**：现在恒返回 True 只是过渡，
+2. **`_should_consider_tools` 应删除**：现在恒返回 True 只是过渡，
    连同它的测试一起清理掉更干净。
+3. **告警未在真实 Prometheus 上验证过**：`promtool check rules` 没跑（本机无 promtool），
+   目前靠 YAML 结构校验 + 指标名比对。上生产前应在真实实例上 `promtool check rules`
+   并人为触发一次，确认真能收到通知。
+
