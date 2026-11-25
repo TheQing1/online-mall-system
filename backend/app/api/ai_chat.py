@@ -18,6 +18,20 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+class _StreamUser:
+    """流式生成期间使用的轻量身份对象：只暴露 ``id``。
+
+    工具层（app.ai.tools）只用到 ``user.id`` 做归属过滤，不需要完整的 ORM 实体。
+    这样也顺带保证了工具**拿不到**用户的其他字段——减少了把敏感信息写进
+    prompt 的可能性。
+    """
+
+    __slots__ = ("id",)
+
+    def __init__(self, user_id: int):
+        self.id = user_id
+
+
 @router.post(
     "/chat",
     # AI 对话每轮都要花 LLM Token，限流既是防滥用也是控成本
@@ -36,6 +50,13 @@ async def chat(
     """
     chat_service.get_or_create_session(db, request.session_id, current_user)
 
+    # 只把 user_id 带进生成器，不带 ORM 实例。
+    # 原因：event_stream 用的是自建 stream_db（见下方注释），而 current_user
+    # 绑定在**请求作用域**的 db 上。流式响应期间请求会话会被回收，再访问
+    # current_user.id 可能触发 DetachedInstanceError——表现为「AI 客服偶发 500」，
+    # 且只有登录用户、只在长回答时复现。工具层只需要一个 user_id，给个轻量对象就够。
+    stream_user = _StreamUser(current_user.id) if current_user is not None else None
+
     async def event_stream():
         # 刻意不用请求作用域的 db：流式响应会长期持有连接，客户端断连时
         # 依赖注入还可能并发关闭会话。这里在生成器内部自建自关。
@@ -47,7 +68,7 @@ async def chat(
             )
             assistant_parts = []
             async for event in generate_stream(
-                stream_db, request.session_id, request.message, trace
+                stream_db, request.session_id, request.message, trace, stream_user
             ):
                 if event.text is not None:
                     assistant_parts.append(event.text)

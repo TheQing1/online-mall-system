@@ -65,6 +65,16 @@ class Settings(BaseSettings):
     # 送入重排的候选条数（召回阶段会多取一些，重排后再收敛到 top-k）
     rag_rerank_candidates: int = 10
 
+    # --- AI 工具链 ---
+    # direct：规则闸门命中就直接执行工具，不经过模型决策轮
+    # llm：   闸门命中后，再用一次 bind_tools 的模型往返决定调哪个工具
+    #
+    # 默认 direct 是实测结论：决策轮一次往返约 1.16s，而工具本身只要 1.15ms，
+    # 订单类问题的 ttft 净增**全部**花在「要不要调用」的判断上。只有一个工具时，
+    # 这个判断的价值远不及其代价。
+    # 工具数量增长到需要在多个工具间挑选时，必须切回 llm。
+    rag_tool_mode: str = "direct"
+
     # File Upload
     upload_dir: str = "static/products"
     max_upload_size: int = 2 * 1024 * 1024  # 2MB

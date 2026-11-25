@@ -133,7 +133,24 @@ rag_stage_fallback_total = Counter(
     # rerank_load_failed  重排模型加载失败，退回召回顺序
     # llm_error           生成阶段异常
     # product_fallback    没用知识库，改走商品兜底
+    # tool_error          工具调用失败（查询异常，已降级为文本）
+    # tool_budget_exceeded 单轮工具调用轮数超出上限，强制收敛
     ["stage"],
+)
+
+tool_call_total = Counter(
+    "tool_call_total",
+    "AI 客服工具调用次数",
+    # 按工具名 × 结果分类。只读工具的结果分类很少，不会造成 label 爆炸。
+    # 这里**刻意不按用户或订单号打标签**——和 rag_best_score 是同一个道理。
+    ["tool_name", "result"],  # result: ok / empty / error
+)
+
+tool_call_duration_seconds = Histogram(
+    "tool_call_duration_seconds",
+    "AI 工具执行耗时（秒）",
+    ["tool_name"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0),
 )
 
 
