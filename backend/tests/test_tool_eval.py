@@ -1,20 +1,17 @@
 """工具链评测：注入策略 + 注入事实的正确性。
 
-**这个文件被整体改写过一次，原因值得记下来。**
+**这个文件被整体改写过两次，两次都值得记下来。**
 
-第一版测的是「关键词闸门准不准」，跑出 20/20 的漂亮数字。后来用一批没照着
+第一次：原先测「关键词闸门准不准」，跑出 20/20 的漂亮数字。后来用一批没照着
 模式表写的口语问句做留出测试，12 条只命中 1 条——那 20/20 是自证：
 用例和实现出自同一双手，测的是我的措辞习惯，不是系统能力。
 
-于是闸门被整个删掉，改成「有用户就查、就注入，用不用交给模型判断」。
-评测也跟着改成验证**新**设计的性质：
+第二次：闸门删掉之后，这里短暂留过一个 `assert rag._should_consider_tools(q) is True`
+的守卫。但那个函数已经没有任何调用方，它通过与否只说明「那个死函数还返回 True」，
+不说明系统行为——**守卫一个死函数等于没守**。现在改成直接断言真实入口的行为。
 
-- 不再问「该不该查」（现在永远查），而是问「注入的内容对不对」；
-- 「政策问题会不会冒出订单号」这件事，不再能用纯函数断言，
-  必须真的跑一遍模型——放在 ``scripts/answer_probe.py`` 里，不进 CI。
-
-这个文件能守住的，是**注入内容的正确性**（真数据、不越权、有明确的空态），
-以及**策略必须是「永远注入」而不是又长出一张关键词表**。
+「政策问题会不会冒出订单号」不能用纯函数断言，必须真的跑一遍模型——
+放在 ``scripts/answer_probe.py`` 里，不进 CI。
 """
 
 from app.ai import rag
@@ -22,19 +19,34 @@ from app.ai.tools import build_tools, execute_tool_calls
 from tests.test_ai_tools import _make_order
 
 
-# --- 策略：不再有关键词闸门 ---
+# --- 策略：不筛选，一律预取 ---
 
 
-def test_policy_has_no_keyword_gate():
-    """守卫：不许再引入关键词/白名单式的路由表。
+def test_decide_tools_returns_context_for_any_question(db, user):
+    """守卫：不许再引入「哪些问题才查订单」的筛选。
 
-    这条用例的存在本身就是一种防御——它会在有人重新加回「哪些词才查订单」
-    这类表时失败。理由见 rag.py 里 ``_should_consider_tools`` 上方那段注释：
-    关键词表在留出集上 12 中 1，而它想省下的只是 203 个 token。
+    直接测真实入口 ``_decide_tools``，而不是某个中间函数：
+    对任何问题（包括明显不是订单问题的「满多少钱包邮」「你好」），
+    它都必须返回非空上下文。若有人加回关键词表或规则路由，
+    这条会失败。
+
+    参数顺序变化（例如要求传一个「是否查」的布尔）也一样会失败——
+    这正是我们想要的：任何把筛选重新塞回链路的改动都挡在外面。
     """
-    # 门函数对任何输入都返回 True，说明它不承担任何筛选职责
+    _make_order(db, user, "GATE-001")
+
     for question in ("我的订单到哪了", "满多少钱包邮", "你好", "", "随便什么"):
-        assert rag._should_consider_tools(question) is True
+        trace = rag.ChatTrace()
+        context, _names = _run_decide(db, question, user, trace)
+        assert context, f"「{question or '(空)'}」没有被预取订单上下文"
+        assert "GATE-001" in context
+
+
+def _run_decide(db, question, user, trace):
+    """同步跑一遍 ``_decide_tools``（它是协程）。"""
+    import asyncio
+
+    return asyncio.run(rag._decide_tools(db, question, "", user, trace))
 
 
 def test_tool_mode_defaults_to_direct():
@@ -42,6 +54,14 @@ def test_tool_mode_defaults_to_direct():
     from app.core.config import settings
 
     assert settings.rag_tool_mode == "direct"
+
+
+def test_anonymous_user_gets_no_context(db):
+    """未登录时不该有任何上下文——否则会去查一个不存在的 user.id。"""
+    trace = rag.ChatTrace()
+    context, names = _run_decide(db, "我的订单到哪了", None, trace)
+    assert context == ""
+    assert names == ""
 
 
 # --- 注入事实的正确性 ---
