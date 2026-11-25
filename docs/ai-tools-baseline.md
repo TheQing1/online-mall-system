@@ -308,9 +308,37 @@ and sum(rate(llm_time_to_first_token_seconds_count[15m])) > 0
 
 1. **工具数量增长时重估**：现在是「有工具就全查」，3 个以上工具时这个策略会失效
    （不可能把所有工具结果都塞进 prompt），届时必须回到模型决策，且要重新量延迟。
-2. **`_should_consider_tools` 应删除**：现在恒返回 True 只是过渡，
-   连同它的测试一起清理掉更干净。
-3. **告警未在真实 Prometheus 上验证过**：`promtool check rules` 没跑（本机无 promtool），
+2. **告警未在真实 Prometheus 上验证过**：`promtool check rules` 没跑（本机无 promtool），
    目前靠 YAML 结构校验 + 指标名比对。上生产前应在真实实例上 `promtool check rules`
    并人为触发一次，确认真能收到通知。
+3. **前端没有工具调用的可视化**：现在订单信息只体现在回答文本里。
+   如果要做，可以在 SSE 里加一种事件类型推订单卡片（前端 `chat.js` 对未知
+   `payload.type` 是静默忽略的，所以加新事件类型不会破坏现有协议）。
+
+---
+
+## 十一、收尾时又改了一次守卫测试
+
+删掉闸门后，`tests/test_tool_eval.py` 里短暂留过：
+
+```python
+assert rag._should_consider_tools(q) is True
+```
+
+这条**没有守住任何东西**。那个函数已经没有调用方了，断言它返回 True
+只说明「死代码还活着」，不说明系统任何行为——比如有人把
+`_decide_tools` 改成「只有含『订单』两字才查」，这条测试照样全绿。
+
+改成直接断言真实入口：
+
+```python
+context, _names = _run_decide(db, question, user, trace)
+assert context and "GATE-001" in context
+```
+
+对「满多少钱包邮」「你好」这类问题也要求返回非空上下文。任何把筛选重新塞回
+链路的改动（包括改函数签名加一个「要不要查」的布尔）都会让它失败。
+
+**教训：守卫要对着行为，不要对着某个恰好存在的函数。** 一个恒真的函数最容易
+写出恒真的测试，而这类测试增加的是信心，不是保障。
 
