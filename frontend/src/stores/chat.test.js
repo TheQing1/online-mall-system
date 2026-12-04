@@ -274,3 +274,150 @@ describe('chat store: 历史加载的鉴权', () => {
     expect(store.loaded).toBe(false)
   })
 })
+
+describe('chat store: 历史会话', () => {
+  let useChatStore
+
+  beforeEach(async () => {
+    localStorage.clear()
+    setActivePinia(createPinia())
+    vi.resetModules()
+    ;({ useChatStore } = await import('@/stores/chat'))
+  })
+
+  function jsonResponse(data, status = 200) {
+    return { ok: status < 400, status, json: async () => data }
+  }
+
+  it('新对话不再删除服务端会话（这是修的那个 bug）', async () => {
+    const store = useChatStore()
+    const before = store.sessionId
+    const calls = []
+    global.fetch = vi.fn(async (url, options) => {
+      calls.push({ url, method: options?.method || 'GET' })
+      return jsonResponse({})
+    })
+
+    await store.newConversation()
+
+    // 关键断言：不许发出任何 DELETE
+    expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(0)
+    // 只是换了 sessionId
+    expect(store.sessionId).not.toBe(before)
+    expect(store.messages).toEqual([])
+  })
+
+  it('loadSessions 拉取并把结果存进列表', async () => {
+    const store = useChatStore()
+    global.fetch = vi.fn(async () =>
+      jsonResponse([
+        { id: 'a', title: '会话A', preview: '预览A', message_count: 2, updated_at: '2026-01-01T00:00:00' },
+        { id: 'b', title: '会话B', preview: '预览B', message_count: 4, updated_at: '2026-01-02T00:00:00' },
+      ])
+    )
+
+    await store.loadSessions()
+
+    expect(store.sessions).toHaveLength(2)
+    expect(store.sessions[0].title).toBe('会话A')
+    expect(store.sessionsLoaded).toBe(true)
+  })
+
+  it('loadSessions 失败时不影响聊天（列表空着但能继续提问）', async () => {
+    const store = useChatStore()
+    global.fetch = vi.fn(async () => {
+      throw new Error('network down')
+    })
+
+    await store.loadSessions()
+
+    expect(store.sessions).toEqual([])
+    expect(store.sessionsLoading).toBe(false)
+    // 关键：没有把 sessionsLoaded 置真，下次还能重试
+    expect(store.sessionsLoaded).toBe(false)
+  })
+
+  it('发送消息后把列表标脏，下次打开会重新拉', async () => {
+    const store = useChatStore()
+    global.fetch = vi.fn(async () =>
+      okResponse(streamOf('data: {"type": "text", "content": "答"}\n\ndata: [DONE]\n\n'))
+    )
+    store.sessionsLoaded = true
+
+    await store.sendMessage('问')
+
+    expect(store.sessionsLoaded).toBe(false)
+  })
+
+  it('切换会话会带 token 拉取该会话的历史', async () => {
+    localStorage.setItem('token', 'tok-123')
+    const store = useChatStore()
+    const calls = []
+    global.fetch = vi.fn(async (url, options) => {
+      calls.push({ url, headers: options?.headers || {} })
+      return jsonResponse([
+        { role: 'user', content: '旧问题', created_at: '2026-01-01T00:00:00' },
+        { role: 'assistant', content: '旧回答', created_at: '2026-01-01T00:00:01' },
+      ])
+    })
+
+    await store.switchSession('sess-x')
+
+    expect(store.sessionId).toBe('sess-x')
+    expect(store.messages).toHaveLength(2)
+    expect(store.messages[0].content).toBe('旧问题')
+    const call = calls.find((c) => c.url.includes('/sessions/sess-x/messages'))
+    expect(call).toBeTruthy()
+    expect(call.headers.Authorization).toBe('Bearer tok-123')
+  })
+
+  it('删除会话会发 DELETE 并从列表移除', async () => {
+    const store = useChatStore()
+    store.sessions = [
+      { id: 'keep', title: '保留' },
+      { id: 'drop', title: '删除' },
+    ]
+    const calls = []
+    global.fetch = vi.fn(async (url, options) => {
+      calls.push({ url, method: options?.method })
+      return jsonResponse({ message: '已删除' })
+    })
+
+    await store.deleteSession('drop')
+
+    expect(calls[0].method).toBe('DELETE')
+    expect(store.sessions.map((s) => s.id)).toEqual(['keep'])
+  })
+
+  it('删除当前会话后切到新会话，避免停在已删除的上下文', async () => {
+    const store = useChatStore()
+    const current = store.sessionId
+    store.messages = [{ role: 'user', content: 'x', products: [] }]
+    global.fetch = vi.fn(async () => jsonResponse({ message: '已删除' }))
+
+    await store.deleteSession(current)
+
+    expect(store.sessionId).not.toBe(current)
+    expect(store.messages).toEqual([])
+  })
+
+  it('删除 404 视为已删除，不抛错（列表照样移除）', async () => {
+    const store = useChatStore()
+    store.sessions = [{ id: 'gone', title: '已不存在' }]
+    global.fetch = vi.fn(async () => ({ ok: false, status: 404, json: async () => ({}) }))
+
+    await expect(store.deleteSession('gone')).resolves.not.toThrow()
+    expect(store.sessions).toEqual([])
+  })
+
+  it('reset 会清空会话列表（换用户不能看到别人的标题）', async () => {
+    const store = useChatStore()
+    store.sessions = [{ id: 'other', title: '别人的会话' }]
+    store.sessionsLoaded = true
+
+    store.reset()
+
+    expect(store.sessions).toEqual([])
+    expect(store.sessionsLoaded).toBe(false)
+  })
+})

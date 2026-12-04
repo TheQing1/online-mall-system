@@ -1,4 +1,4 @@
-<template>
+﻿<template>
   <div class="ai-chatbot">
     <!-- data-testid 是给 e2e 用的稳定锚点。此前用例靠
          `.chat-trigger, .ai-chat-trigger, button:has(.el-icon)` 定位，两个类都不存在，
@@ -16,12 +16,55 @@
       <template #header>
         <div class="chat-header">
           <span>🛎️ AI 智能客服</span>
-          <div>
-            <el-button link size="small" @click="chat.newConversation()">新对话</el-button>
+          <div class="chat-actions">
+            <el-button
+              link
+              size="small"
+              data-testid="ai-chat-history-toggle"
+              @click="toggleHistory"
+            >
+              <el-icon><Clock /></el-icon>
+              历史
+            </el-button>
+            <el-button link size="small" data-testid="ai-chat-new" @click="startNew">
+              新对话
+            </el-button>
             <el-button :icon="Close" circle size="small" @click="chat.close()" />
           </div>
         </div>
       </template>
+
+      <!-- 历史会话区：默认收起，点「历史」展开。
+           刻意不用 el-drawer：客服窗本身已经是悬浮层，再叠一层抽屉
+           会出现「遮罩盖住客服窗、点头像什么也点不到」的问题。 -->
+      <div v-if="historyOpen" class="chat-history" data-testid="ai-chat-history">
+        <div v-if="chat.sessionsLoading" class="history-empty">加载中…</div>
+        <div v-else-if="!chat.sessions.length" class="history-empty">
+          还没有历史会话。<br />登录后聊过的对话会出现在这里。
+        </div>
+        <div
+          v-for="item in chat.sessions"
+          :key="item.id"
+          :class="['history-item', { active: item.id === chat.sessionId }]"
+          :data-testid="`ai-chat-session-${item.id}`"
+          @click="openSession(item)"
+        >
+          <div class="history-main">
+            <div class="history-title">{{ item.title }}</div>
+            <div class="history-preview">{{ item.preview || '（无内容）' }}</div>
+          </div>
+          <el-button
+            link
+            type="danger"
+            size="small"
+            class="history-del"
+            :data-testid="`ai-chat-delete-${item.id}`"
+            @click.stop="removeSession(item)"
+          >
+            <el-icon><Delete /></el-icon>
+          </el-button>
+        </div>
+      </div>
 
       <div class="chat-messages" ref="msgContainer">
         <div v-if="!chat.messages.length" class="chat-empty">
@@ -84,12 +127,14 @@
 
 <script setup>
 import { ref, watch, nextTick } from 'vue'
-import { ChatDotRound, Close } from '@element-plus/icons-vue'
+import { ChatDotRound, Close, Clock, Delete } from '@element-plus/icons-vue'
+import { ElMessageBox, ElMessage } from 'element-plus'
 import { useChatStore } from '@/stores/chat'
 
 const chat = useChatStore()
 const inputText = ref('')
 const msgContainer = ref(null)
+const historyOpen = ref(false)
 
 const quickQuestions = [
   '怎么申请退款？',
@@ -97,6 +142,40 @@ const quickQuestions = [
   '有什么手机推荐？',
   '怎么转人工客服？',
 ]
+
+async function toggleHistory() {
+  historyOpen.value = !historyOpen.value
+  if (historyOpen.value) await chat.loadSessions(true)
+}
+
+async function startNew() {
+  // 只切换，不删除。删除是下面那个显式的删除按钮才做的事。
+  await chat.newConversation()
+  historyOpen.value = false
+}
+
+async function openSession(item) {
+  await chat.switchSession(item.id)
+  historyOpen.value = false
+}
+
+async function removeSession(item) {
+  try {
+    await ElMessageBox.confirm(
+      `删除后这条对话无法恢复，确定删除「${item.title}」吗？`,
+      '删除对话',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+    )
+  } catch {
+    return // 用户取消
+  }
+  try {
+    await chat.deleteSession(item.id)
+    ElMessage.success('已删除')
+  } catch {
+    ElMessage.error('删除失败，请稍后重试')
+  }
+}
 
 async function ask(q) {
   inputText.value = q
@@ -141,8 +220,86 @@ function scrollToBottom() {
   height: min(560px, calc(100vh - 100px));
   display: flex; flex-direction: column;
 }
+
+/* Element Plus 的 el-card 会在 .chat-window 里再套一层 .el-card__body，
+   而**真正承载 flex 子项的是这一层**，不是 .chat-window 本身。
+   它默认 min-height: auto，内容撑多高它就长多高——历史面板展开后
+   「历史 240 + 对话 255 + 输入 32」超出了可用高度，多出来的部分被
+   .chat-window 的 overflow: hidden 裁掉，输入框直接跑到窗口外
+   （实测 y=900.78，而窗口底边在 876）。
+
+   两处缺一不可：
+   - 让 __body 成为 flex 列容器并占据剩余高度；
+   - 给 __body 和内部的对话区都写 min-height: 0，
+     否则它们拒绝收缩到内容以下，还是会把输入框顶出去。 */
+.chat-window :deep(.el-card__body) {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px;
+  overflow: hidden;
+}
 .chat-header { display: flex; justify-content: space-between; align-items: center; }
-.chat-messages { flex: 1; overflow-y: auto; padding: 8px 0; }
+.chat-actions { display: flex; align-items: center; gap: 2px; }
+
+/* 历史会话区。限高 + 滚动，避免会话多了把对话区挤没。
+   与 .chat-messages 是两个独立的滚动容器：历史是「浏览」，对话是「阅读」，
+   混在一起会让滚动位置互相干扰。 */
+.chat-history {
+  border-bottom: 1px solid #ebeef5;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 6px 0;
+  background: #fafafa;
+}
+.history-empty {
+  padding: 16px 12px;
+  text-align: center;
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.8;
+}
+.history-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  cursor: pointer;
+  border-left: 3px solid transparent;
+}
+.history-item:hover { background: #eef5ff; }
+.history-item.active {
+  background: #e6f0ff;
+  border-left-color: #409eff;
+}
+.history-main { min-width: 0; flex: 1; }
+.history-title {
+  font-size: 13px;
+  color: #303133;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.history-preview {
+  font-size: 12px;
+  color: #909399;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 2px;
+}
+/* 删除按钮平时淡一点，hover 才明显：避免整列红叉很吵，又要保证能找到 */
+.history-del { opacity: 0.45; flex-shrink: 0; }
+.history-item:hover .history-del { opacity: 1; }
+
+/* min-height: 0 是必须的，不是可选的。
+   flex 子项的默认 min-height 是 auto，意味着它**不会收缩到比内容还小**。
+   历史面板一展开，对话区本该让出 240px 高度，但它拒绝收缩，
+   于是把输入框整个顶出了视口——实测输入框 y=900.78，而视口高度只有 900，
+   用户点不到输入框，等于「一打开历史就不能发消息了」。
+   桌面端 560px 高的窗体上就会发生，和移动端无关。 */
+.chat-messages { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 0; }
 .chat-empty { text-align: center; color: #666; padding: 30px 10px; font-size: 13px; line-height: 1.8; }
 .quick-questions { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
 .quick-tag { cursor: pointer; border-radius: 14px; justify-content: flex-start; }

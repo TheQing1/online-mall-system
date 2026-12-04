@@ -127,3 +127,65 @@ def list_user_sessions(db: Session, user) -> List[ChatSession]:
         .order_by(ChatSession.updated_at.desc())
         .all()
     )
+
+
+def list_sessions_for_display(db: Session, user, limit: int = 50) -> List[dict]:
+    """历史会话列表（带最后一条消息预览）。
+
+    **为什么单独写一个、而不是让路由层拿 ORM 对象自己拼**：
+    预览需要「每个会话的最后一条消息」。最直觉的写法是遍历会话再逐条查，
+    那是 N+1：50 个会话就是 51 次查询。这里一次性把消息按会话取回来再归组。
+
+    只返回**当前用户**的会话——未登录（user 为 None）返回空列表，
+    因为匿名会话没有可归属的主体，列出来只会把别人的记录暴露给你
+    （匿名会话仅靠 UUID 不可猜性保护，不该被枚举）。
+    """
+    if user is None:
+        return []
+
+    sessions = (
+        db.query(ChatSession)
+        .filter(ChatSession.user_id == user.id)
+        # 稳定的次级排序：`updated_at` 在 MySQL 里是 DATETIME（秒精度），
+        # 同一秒内建的多个会话用单列排序时顺序**不确定**——分页或刷新后
+        # 列表会跳动，用户会觉得「我那个对话刚才还在第一位」。
+        # 加 id 兜底让同秒内的顺序至少是确定的（UUID 不表意，但稳定即可）。
+        .order_by(ChatSession.updated_at.desc(), ChatSession.id.desc())
+        .limit(limit)
+        .all()
+    )
+    if not sessions:
+        return []
+
+    session_ids = [s.id for s in sessions]
+    # 一次取回这些会话的**全部**消息，按 (session_id, id) 排序后在内存里归组。
+    # 取全部而不是每个会话取最后一条，是因为 MySQL 里「每组取最后一条」需要
+    # 窗口函数或相关子查询，对这个小规模数据不值得；而且列表本身有 limit。
+    rows = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.session_id.in_(session_ids))
+        .order_by(ChatMessage.session_id, ChatMessage.id)
+        .all()
+    )
+
+    grouped: dict = {}
+    for message in rows:
+        grouped.setdefault(message.session_id, []).append(message)
+
+    result = []
+    for session in sessions:
+        messages = grouped.get(session.id, [])
+        last = messages[-1] if messages else None
+        preview = ""
+        if last is not None:
+            preview = (last.content or "").strip().replace("\n", " ")[:80]
+        result.append(
+            {
+                "id": session.id,
+                "title": session.title or "新会话",
+                "preview": preview,
+                "message_count": len(messages),
+                "updated_at": session.updated_at,
+            }
+        )
+    return result

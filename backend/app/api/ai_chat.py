@@ -9,7 +9,7 @@ from app.core.database import get_db, get_session_factory
 from app.core.deps import get_optional_user
 from app.core.ratelimit import rate_limit
 from app.models.user import User
-from app.schemas.chat import ChatRequest, ChatMessageOut
+from app.schemas.chat import ChatRequest, ChatMessageOut, ChatSessionOut
 from app.schemas.common import MessageResponse
 from app.services import chat_service
 
@@ -110,6 +110,21 @@ async def chat(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.get("/sessions", response_model=list[ChatSessionOut])
+def list_sessions(
+    current_user: User = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
+    """当前用户的历史会话列表。
+
+    未登录返回空列表而不是 401：AI 客服本来就允许匿名使用，
+    前端拉列表时不该因为「没登录」而弹一个错误。匿名会话没有归属主体，
+    也无法枚举（仅靠 UUID 不可猜性保护）。
+    """
+    rows = chat_service.list_sessions_for_display(db, current_user)
+    return [ChatSessionOut(**row) for row in rows]
 
 
 @router.get("/sessions/{session_id}/messages", response_model=list[ChatMessageOut])

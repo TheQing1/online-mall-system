@@ -1,4 +1,4 @@
-# Online Mall —— 基于 LangChain 的 AI 智能客服商城系统
+﻿# Online Mall —— 基于 LangChain 的 AI 智能客服商城系统
 
 [![CI](https://github.com/TheQing1/online-mall-system/actions/workflows/ci.yml/badge.svg)](https://github.com/TheQing1/online-mall-system/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -17,8 +17,8 @@
 - **检索效果可量化**：自建 22 篇知识文档 + **51 条评测集**，在同一套评测、同一条线上
   代码路径上测出三级提升：纯向量 recall@1 84.3% → BM25 混合检索 90.2% →
   加交叉编码器重排 **92.2%，且 recall@3 达到 100%**。
-- **工程化**：156 个 pytest 用例（覆盖率 77%）+ 24 个前端 vitest 单测 +
-  18 个 Playwright 端到端用例（真浏览器、断言控制台零报错、含移动端视口）；
+- **工程化**：165 个 pytest 用例（覆盖率 77%）+ 33 个前端 vitest 单测 +
+  22 个 Playwright 端到端用例（真浏览器、断言控制台零报错、含移动端视口）；
   Alembic 迁移**可回滚**（有真实 MySQL 往返用例）；
   GitHub Actions 一条流水线跑完全部检查。
 - **移动端可用**：全站响应式（自适应网格 + 媒体查询），375px 视口下有专门的
@@ -96,7 +96,8 @@
 - 订单：取消、确认收货、申请退款（审核流转 + 库存销量回滚）
 - 用户：注册登录、地址管理、我的订单、我的收藏
 - AI 客服：多轮会话（历史持久化）、检索改写、商品推荐卡片、流式输出；
-  **能查自己的订单**（工具调用，见下方「AI 客服的工具链」）
+  **能查自己的订单**（工具调用，见下方「AI 客服的工具链」）；
+  **历史会话列表**（可切回旧对话、可单独删除）
 
 **管理后台**
 
@@ -141,6 +142,30 @@
 指标分 `ok` / `empty` / `error` 三档（空结果和失败必须分开，否则看不出是不是故障）；
 工具链面板 2 块 + AI 告警 3 条，其中 `AiToolSilent` 专门盯「AI 在答但工具一次没被调用」这种
 不报错的静默失效。
+
+## AI 客服的历史会话
+
+客服面板右上角有「历史」入口，列出你聊过的所有会话（标题 + 最后一条消息预览），
+点进去可以切回旧对话，每条右侧可以单独删除。
+
+**这里修过一个会丢数据的缺陷**：原先点「新对话」会直接对服务端发 `DELETE`
+（见 `stores/chat.js` 的注释），把当前对话从数据库里**物理删除**，
+而界面上没有任何入口能找回来。同时 `chat_service.list_user_sessions` 虽然写好了，
+却没有任何路由调用它——**会话存在库里，但用户永远看不到**。
+
+现在的行为：
+
+- 「新对话」只切换 sessionId，**不删任何数据**，旧会话留在历史列表里；
+- 删除是**显式**动作，带二次确认，只删用户明确点的那一条；
+- 列表只返回**当前登录用户自己**的会话。匿名会话不出现（没有归属主体，
+  仅靠 UUID 不可猜性保护，不该被枚举）；未登录调用返回空数组而不是 401，
+  这样前端拉列表不会在控制台留下一条报错。
+
+顺带修掉一个只有量几何位置才看得见的布局缺陷：`el-card` 内部还有一层
+`.el-card__body` 才是真正的 flex 容器，它默认 `min-height: auto`、拒绝收缩，
+历史面板一展开就把输入框顶到窗口外（实测 `y=900.78`，窗口底边 876）——
+**表现为「一打开历史就发不了消息」**，而截图上看一切正常。
+`e2e/ai-chat-history.spec.js` 里有一条断言几何位置的用例守着它。
 
 ## 快速开始
 
@@ -334,7 +359,7 @@ bash deploy/rollback.sh --latest --dry-run   # 先看会做什么
 
 ```bash
 cd backend && pip install -r requirements-dev.txt
-pytest                                    # 156 个用例，其中 118 个不需要 MySQL / Redis / 联网
+pytest                                    # 165 个用例，其中 118 个不需要 MySQL / Redis / 联网
 pytest -m "mysql or redis" -v             # 20 个集成用例：真实 MySQL 与 Redis
 pytest --cov=app --cov-report=term-missing
 ruff check .                              # 静态检查
@@ -383,7 +408,7 @@ CI 里有一个独立的 `e2e` 任务跑这套用例（起 MySQL + Redis + API +
 │  ├─ app/ai            # RAG 链路（retriever / reranker / rag / indexer）
 │  ├─ app/core          # 配置/安全/缓存/限流/锁/日志/指标/后台任务/商品目录
 │  ├─ alembic           # 数据库迁移
-│  ├─ tests             # 156 个 pytest 用例
+│  ├─ tests             # 165 个 pytest 用例
 │  ├─ loadtest/         # Locust 压测脚本
 │  └─ static/products/  # 商品图（文件名 = 商品 slug）
 ├─ deploy/              # 部署脚本、配置校验、部署自检、备份与回滚、Caddyfile
@@ -432,7 +457,7 @@ CI 里有一个独立的 `e2e` 任务跑这套用例（起 MySQL + Redis + API +
 |---|---|
 | [`docs/engineering-notes.md`](docs/engineering-notes.md) | 设计取舍、部署运维做法、修复记录、验证边界 |
 | [`docs/ai-tools-baseline.md`](docs/ai-tools-baseline.md) | 工具链改造：两次被数据推翻的设计、留出集证据、成本实测 |
-| [`docs/interview-qa.md`](docs/interview-qa.md) | 65 个面试问答（与代码同步维护） |
+| [`docs/interview-qa.md`](docs/interview-qa.md) | 72 个面试问答（与代码同步维护） |
 | [`docs/resume-project.md`](docs/resume-project.md) | 简历描述三版 + 数字证据索引 + 负向结论 |
 
 ## 许可
