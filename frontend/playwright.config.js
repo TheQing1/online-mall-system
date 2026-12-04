@@ -1,4 +1,4 @@
-// 端到端冒烟测试：真浏览器打开真页面，验证「页面能不能用」。
+﻿// 端到端冒烟测试：真浏览器打开真页面，验证「页面能不能用」。
 //
 // 与单测的分工：单元测试该测纯逻辑，这里只管「渲染出来了吗、点得动吗、
 // 控制台有没有报错」——尤其是按需引入组件这类改动，缺样式或组件没注册
@@ -27,7 +27,7 @@ export default defineConfig({
       name: 'mall',
       // 注意：testMatch 匹配的是完整路径，不能写 ^ 锚定文件名
       // search-suggest 是新加的搜索自动补全用例，同属商城前台
-      testMatch: /(mall(-styles)?|search-suggest)\.spec\.js$/,
+      testMatch: /(mall(-styles)?|search-suggest|ai-chat-history)\.spec\.js$/,
       use: { baseURL: 'http://localhost:5173' },
     },
     {

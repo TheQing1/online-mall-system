@@ -16,6 +16,11 @@ export const useChatStore = defineStore('chat', () => {
   const isTyping = ref(false)
   const loaded = ref(false)
 
+  // 历史会话列表。只在用户登录后才有内容（未登录时后端返回空数组）。
+  const sessions = ref([])
+  const sessionsLoading = ref(false)
+  const sessionsLoaded = ref(false)
+
   const sessionId = ref(localStorage.getItem('chat_session_id') || newSessionId())
 
   function persistSession() {
@@ -158,21 +163,85 @@ export const useChatStore = defineStore('chat', () => {
       if (lastMsg) lastMsg.content = '抱歉，AI 客服暂时不可用，请稍后再试。'
     } finally {
       isTyping.value = false
+      // 这一轮的标题/排序可能在服务端变了（首条消息会写标题、更新 updated_at），
+      // 标脏让下次打开历史列表时重新拉。这里**不立即拉**：
+      // 用户多半不会马上翻历史，白花一次请求。
+      sessionsLoaded.value = false
     }
   }
 
-  async function newConversation() {
-    // 清除历史会话，开一个新会话
+  /** 拉取历史会话列表。
+   *
+   * 未登录时后端返回空数组（不是 401），所以这里不需要分支判断——
+   * 少一个分支就少一处「登录前后行为不一致」的隐患。
+   */
+  async function loadSessions(force = false) {
+    if (sessionsLoading.value) return
+    if (sessionsLoaded.value && !force) return
+    sessionsLoading.value = true
     try {
-      await fetch(`/api/v1/ai-chat/sessions/${sessionId.value}`, {
-        method: 'DELETE',
-        headers: authHeaders(),
-      })
+      const res = await fetch('/api/v1/ai-chat/sessions', { headers: authHeaders() })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      sessions.value = await res.json()
+      sessionsLoaded.value = true
     } catch {
-      // 删除失败也照样开新会话：本地状态才是用户直接感知到的东西
+      // 拉列表失败不该影响聊天本身：历史入口空着，用户仍能正常提问
+      sessions.value = []
+    } finally {
+      sessionsLoading.value = false
     }
-    reset()
-    loaded.value = true
+  }
+
+  /** 切换到某个历史会话。 */
+  async function switchSession(id) {
+    if (isTyping.value || id === sessionId.value) return
+    sessionId.value = id
+    persistSession()
+    messages.value = []
+    loaded.value = false
+    // 有历史就直接拉，不必等下次 init
+    localStorage.setItem('chat_has_chatted', '1')
+    await init()
+  }
+
+  /** 删除一个历史会话。
+   *
+   * 与「新对话」严格区分：删除是**显式**动作，用户点了才会丢数据。
+   */
+  async function deleteSession(id) {
+    const res = await fetch(`/api/v1/ai-chat/sessions/${id}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    })
+    if (!res.ok && res.status !== 404) {
+      throw new Error(`HTTP ${res.status}`)
+    }
+    sessions.value = sessions.value.filter((item) => item.id !== id)
+    // 删的正好是当前会话：切到一个新会话，避免停留在已删除的上下文里
+    if (id === sessionId.value) {
+      sessionId.value = newSessionId()
+      persistSession()
+      localStorage.removeItem('chat_has_chatted')
+      messages.value = []
+      loaded.value = false
+    }
+  }
+
+  /** 开一个新会话。
+   *
+   * **不再删除服务端会话**。修复前这里发 DELETE，用户点一下「新对话」
+   * 就把当前对话从数据库里物理删掉了——而界面上没有任何地方能找回它。
+   * 现在只是换一个 sessionId，旧会话留在库里，可以在历史列表里找回来。
+   */
+  async function newConversation() {
+    sessionId.value = newSessionId()
+    persistSession()
+    localStorage.removeItem('chat_has_chatted')
+    messages.value = []
+    loaded.value = false
+    isTyping.value = false
+    // 新会话刚建，列表里还没有它；刷新一次让「刚聊过的」出现在最前面
+    sessionsLoaded.value = false
   }
 
   /** 退出登录/切换用户时调用：丢弃会话 id 与内存中的消息。 */
@@ -184,6 +253,10 @@ export const useChatStore = defineStore('chat', () => {
     messages.value = []
     loaded.value = false
     isTyping.value = false
+    // 换用户时必须清掉上一个用户的会话列表，否则会看到别人的标题
+    sessions.value = []
+    sessionsLoaded.value = false
+    sessionsLoading.value = false
   }
 
   persistSession()
@@ -192,9 +265,16 @@ export const useChatStore = defineStore('chat', () => {
     isOpen,
     isTyping,
     loaded,
+    sessions,
+    sessionsLoading,
+    sessionsLoaded,
+    sessionId,
     toggle,
     close,
     init,
+    loadSessions,
+    switchSession,
+    deleteSession,
     sendMessage,
     newConversation,
     reset,

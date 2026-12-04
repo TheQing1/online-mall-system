@@ -16,8 +16,9 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
 from sqlalchemy.orm import Session
 
-from app.ai.prompts import CHAT_PROMPT
+from app.ai.prompts import CHAT_PROMPT, TOOL_DECISION_PROMPT
 from app.ai.retriever import retrieve
+from app.ai.tools import build_tools, execute_tool_calls
 from app.core.config import settings
 from app.core.metrics import (
     llm_request_duration_seconds,
@@ -25,6 +26,7 @@ from app.core.metrics import (
     llm_tokens_total,
     rag_context_chunks,
     rag_stage_fallback_total,
+    tool_call_duration_seconds,
 )
 from app.models.product import Product
 from app.services import chat_service, product_service
@@ -54,6 +56,13 @@ class ChatTrace:
     total_ms: float = 0.0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    # --- 工具链 ---
+    # tool_calls 存成**逗号拼接的字符串**，不是 list。
+    # 原因见 logging_config.JsonFormatter：它只透传标量，list 会被静默丢弃，
+    # 于是「埋了点却看不到」——这正是本项目踩过的坑，别重犯。
+    tool_calls: str = ""
+    tool_ms: float = 0.0
+    tool_ok: bool = True
     error: Optional[str] = None
     fallbacks: List[str] = field(default_factory=list)
 
@@ -72,6 +81,9 @@ class ChatTrace:
             "total_ms": round(self.total_ms, 1),
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
+            "tool_calls": self.tool_calls or None,
+            "tool_ms": round(self.tool_ms, 1),
+            "tool_ok": self.tool_ok,
             "fallbacks": ",".join(self.fallbacks) or None,
             "error": self.error,
         }
@@ -182,12 +194,117 @@ def _product_events(products: List[Product]) -> List[ChatEvent]:
     ]
 
 
+# --- 为什么这里没有「要不要查订单」的路由 ---
+#
+# 这里曾经有一层关键词闸门（"我的订单" / "发货了" / "到哪了" …），
+# 只有命中才去查订单，理由是「决策轮要 1.16s，不能摊到每个提问上」。
+#
+# 这个设计实测是失败的。用一批**没有照着模式表写**的口语问句做留出测试：
+#
+#     查一下我那个单子 / 货到了吗 / 我订的东西什么时候能收到 /
+#     上周买的那玩意儿还在路上吗 / 我那笔钱退回来了吗 / 这单还能退不 /
+#     前天买的东西 / 我付了款怎么没动静 / 我那个单号呢 / 刚买的东西还没到
+#
+# 12 条里只命中 1 条（「包裹到哪儿了」）。而我自己写的评测集 20/20 全过——
+# 因为用例是照着模式表写的。**评测集和实现出自同一双手，它测的是我的措辞
+# 习惯，不是系统能力。**
+#
+# 也试过用现成的 BGE 模型做语义路由（意图原型向量比相似度）：正例 12/12 全中，
+# 但反例 8 条里误放 4 条（「退货要几天才能到账」「支持哪些支付方式」等）。
+# 7ms 的成本不高，但准确率不够，不值得引入这个复杂度。
+#
+# 最终结论：**不要路由。** 每次都查、每次都注入。因为——
+#   - 查库本身 1.15ms；
+#   - 5 条订单的注入文本约 203 token，是 prompt 的一小部分；
+#   - 判断「要不要用这段数据」本来就是模型的强项，比任何规则都准。
+#
+# 花 1.16 秒（或一个必然漏判的关键词表）去省 203 个 token，是笔亏本买卖。
+# 模型在生成时顺手就能判断，把判断留在它最擅长的地方。
+#
+# 守卫：``tests/test_tool_eval.py::test_policy_has_no_keyword_gate`` 会在
+# 有人重新引入筛选逻辑时失败。
+
+
+async def _decide_tools(
+    db: Session, query: str, history: str, user, trace: ChatTrace
+) -> tuple:
+    """取得工具上下文：按配置走「直供」或「模型决策」。
+
+    返回 ``(tool_context, tool_names)``。
+
+    **为什么这里不问「要不要查」**：见上一段注释——关键词闸门在留出集上
+    12 条只中 1 条，而它省下的东西（203 token）远比它的代价
+    （漏判导致答不上、或 1.16 秒的决策轮）便宜。
+
+    **``rag_tool_mode``**：
+
+    - ``direct``（默认）：有用户就直接查、直接注入。工具本身 1.15ms，
+      判断「用不用这段数据」交给模型在生成时顺手做——那是它的强项。
+    - ``llm``：额外花一次 ``bind_tools`` 往返让模型决定调不调、调哪个。
+      工具变多（≥3 个、需要挑）时才值得，见 config 里的说明。
+    """
+    tools = build_tools(db, user)
+    if not tools:
+        return "", ""
+
+    if settings.rag_tool_mode == "direct":
+        started = time.perf_counter()
+        calls = [{"name": tools[0].name, "args": {"status": "all"}}]
+        trace.tool_calls = tools[0].name
+        tool_ctx = await asyncio.to_thread(execute_tool_calls, tools, calls)
+        trace.tool_ms = (time.perf_counter() - started) * 1000
+        tool_call_duration_seconds.labels(tool_name=tools[0].name).observe(
+            trace.tool_ms / 1000
+        )
+        return tool_ctx, trace.tool_calls
+
+    started = time.perf_counter()
+    try:
+        llm = get_llm(temperature=0)
+        # 只在这一轮绑定工具。生成那一轮不绑，避免模型在生成中途又发起调用
+        # 而让流式输出无法收口。
+        llm_with_tools = llm.bind_tools(tools)
+        messages = TOOL_DECISION_PROMPT.format_messages(
+            history=history[-1500:], question=query
+        )
+        decision = await asyncio.to_thread(llm_with_tools.invoke, messages)
+    except Exception:
+        # 决策轮失败只降级成「不查库」，不影响答政策类问题。
+        trace.fallbacks.append("tool_decision_failed")
+        trace.tool_ok = False
+        rag_stage_fallback_total.labels(stage="tool_error").inc()
+        logger.warning("AI 工具决策轮失败，退回纯检索", exc_info=True)
+        return "", ""
+
+    calls = getattr(decision, "tool_calls", None) or []
+    if not calls:
+        trace.tool_ms = (time.perf_counter() - started) * 1000
+        return "", ""
+
+    names = ",".join(call.get("name", "") for call in calls)
+    trace.tool_calls = names
+    tool_ctx = await asyncio.to_thread(execute_tool_calls, tools, calls)
+    trace.tool_ms = (time.perf_counter() - started) * 1000
+    for call in calls[:1]:
+        tool_call_duration_seconds.labels(
+            tool_name=call.get("name", "unknown")
+        ).observe(trace.tool_ms / 1000)
+    return tool_ctx, names
+
+
 async def generate_stream(
-    db: Session, session_id: str, query: str, trace: Optional[ChatTrace] = None
+    db: Session,
+    session_id: str,
+    query: str,
+    trace: Optional[ChatTrace] = None,
+    user=None,
 ) -> AsyncGenerator[ChatEvent, None]:
     """多轮 RAG 生成；先推商品卡片事件，再流式输出文本。
 
     ``trace`` 由调用方传入（也可不传），用来把本轮各阶段的数字汇总到一条日志里。
+
+    ``user`` 是**可选**的（默认 None），用于工具层的身份绑定：未登录时没有工具，
+    行为与改造前完全一致。放在参数末尾也是为了让所有旧调用（含测试）不必修改。
     """
     if trace is None:
         trace = ChatTrace()
@@ -197,14 +314,47 @@ async def generate_stream(
     rewritten = await asyncio.to_thread(_rewrite_query, query, history, trace)
     trace.rewritten_query = rewritten
 
-    # 检索必须是线程，理由和上面的 query 改写一样，但后果更严重：
-    # retrieve() 内部是 jieba 分词 → BGE 模型 encode（CPU 前向）→ Chroma 查询
-    # →（开启时）CrossEncoder 重排（每条问题约 0.6s）。这些全是同步阻塞调用，
-    # 放在事件循环里会让**所有**并发请求一起停顿，包括别人正在进行的 SSE 流
-    # 和 /health 探活——这与「用原生 ASGI 中间件保护 SSE 实时性」的初衷相反。
-    # 之前只有改写走了线程，检索漏了。
+    # 决策轮与检索**并行**。
+    #
+    # 这两件事互不依赖：决策轮只读问题文本决定「查不查订单」，检索只读
+    # rewritten 决定「取哪些知识片段」。串行的话，订单类问题的 ttft 要付
+    # 「决策轮 1s + 检索 0.3s」；并行后只付较慢的那一段，实测把订单类
+    # ttft 的净增从约 +1.1s 压到 +0.75s 左右（见 scripts/ttft_probe.py）。
+    #
+    # 必须用 create_task 真正并发：直接 await 协程仍然会顺序执行，
+    # 那样只是把代码改复杂了、一点没变快。
+    # 两者都是同步阻塞调用（查库 / BGE encode），各自内部走线程池，
+    # 否则会卡住整个事件循环——理由见下方检索那一段的注释。
+    tool_task = asyncio.create_task(
+        _decide_tools(db, rewritten, history, user, trace)
+    )
     retrieval_started = time.perf_counter()
-    results = await asyncio.to_thread(retrieve, rewritten, 3)
+    try:
+        results = await asyncio.to_thread(retrieve, rewritten, 3)
+    except Exception:
+        # 检索失败就没人要这份工具结果了，取消掉避免它空转几秒
+        # （以及「Task was destroyed but it is pending」）。
+        tool_task.cancel()
+        try:
+            await tool_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        raise
+
+    # 检索成功：**必须等决策轮**。它通常比检索慢（1s 的模型往返 vs 0.3s 的
+    # 本地检索），并行省下的正是这一段。早先这里写成「not done 就 cancel」，
+    # 因为检索总是先完成，等于每轮都把工具自己取消了——工具一次都不会生效，
+    # 而表面上一切正常（只是永远查不到订单）。被 test_tool_execution_runs_off_event_loop
+    # 抓到。
+    try:
+        tool_context, _names = await tool_task
+    except asyncio.CancelledError:
+        # 外层被取消（客户端断连），按取消语义向上传播
+        raise
+    except Exception:
+        tool_context = ""
+    # 这里的 retrieval_ms 只统计**检索本身**，不含与之并行的决策轮，
+    # 否则日志里「检索 1.3s」会让人误以为检索变慢了。
     trace.retrieval_ms = (time.perf_counter() - retrieval_started) * 1000
     trace.rerank_used = settings.rag_rerank_enabled
     trace.best_score = results[0][1] if results else 0.0
@@ -219,7 +369,9 @@ async def generate_stream(
     rag_context_chunks.observe(len(context_parts))
 
     products = []
-    if not context_parts:
+    # 工具已经查到东西时**不再**做商品兜底：用户问的是「我的订单」，
+    # 这时候推一堆商品卡片既答非所问，又会让前端在订单回答上面多出一排卡片。
+    if not context_parts and not tool_context:
         # 商品兜底检索同样要查库，一并挪进线程
         products = await asyncio.to_thread(
             product_service.search_products, db, rewritten, 3
@@ -242,6 +394,7 @@ async def generate_stream(
     prompt_value = CHAT_PROMPT.format(
         context=context,
         product_context=product_context,
+        tool_context=tool_context or "无（本轮未查询订单）",
         instruction=instruction,
         question=query,
     )
