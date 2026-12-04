@@ -14,6 +14,19 @@ const DEMO = { username: 'demo', password: 'demo123' }
  *
  * 这里必须用真浏览器，因为要验证的是「点一下之后发生了什么」——
  * 单测只能断言 fetch 的调用形态，验证不了按钮真的接上了这个行为。
+ *
+ * --- 关于「不发真实消息」--- 
+ *
+ * 这些用例**刻意不通过 UI 发消息**，而是在页面里直接调接口造数据。
+ *
+ * 原因：CI 的 e2e job 没有配置 DEEPSEEK_API_KEY（也不该配——那等于把
+ * 真实 token 花在每次 push 上）。而发一条消息就会真的调 LLM：
+ * 没 key 时后端抛 ValueError，前端收到 [ERROR] 帧，用例必然失败。
+ *
+ * 第一版就是每条用例都真发消息，本地全绿、CI 必红——典型的
+ * 「在有资源的地方验证」。改成用 API 造数据后，验证的仍然是
+ * 「新对话不删库」「能切回」「能删除」这些真正要守的行为，
+ * 只是不依赖模型。
  */
 test.describe('AI 客服历史会话', () => {
   test.beforeEach(async ({ page }) => {
@@ -25,6 +38,40 @@ test.describe('AI 客服历史会话', () => {
     await expect(page.getByText(DEMO.username).first()).toBeVisible({ timeout: 10_000 })
   })
 
+  /**
+   * 在浏览器上下文里直接造一个历史会话（走真实接口、带真实 token）。
+   *
+   * **不依赖 DEEPSEEK_API_KEY**：服务端在开流之前就先
+   * `get_or_create_session()`，并在生成之前把用户消息落库
+   * （见 api/ai_chat.py 的 event_stream）。所以即使后面的模型调用失败，
+   * 会话与标题也已经写进库了——这正是我们要造的数据。
+   *
+   * 于是这套用例在两种环境下都能跑：
+   * - 有 key 的本地：真的答一轮（几秒）；
+   * - 没 key 的 CI：模型调用立刻失败，但会话已经建好，行为验证不受影响。
+   *
+   * 返回 sessionId，方便调用方直接断言。
+   */
+  async function seedSession(page, question) {
+    return page.evaluate(async (text) => {
+      const sessionId = crypto.randomUUID()
+      const token = localStorage.getItem('token')
+      try {
+        await fetch('/api/v1/ai-chat/chat', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ session_id: sessionId, message: text }),
+        })
+      } catch {
+        // 网络层失败也无所谓：我们只要服务端落库的那部分
+      }
+      return sessionId
+    }, question)
+  }
+
   test('新对话不会删除已有会话，历史里还能找回来', async ({ page }) => {
     const problems = watchConsole(page)
 
@@ -33,12 +80,8 @@ test.describe('AI 客服历史会话', () => {
     await page.getByTestId('ai-chat-fab').click()
     await expect(page.getByTestId('ai-chat-window')).toBeVisible()
 
-    // 1) 先聊一句，产生一个真实会话
-    await page.getByPlaceholder(/输入你的问题/).fill('满多少钱包邮')
-    await page.keyboard.press('Enter')
-    // 等流式输出结束（发送按钮重新可用）
-    await expect(page.locator('.chat-msg.assistant .msg-bubble').last())
-      .toContainText(/99|包邮/, { timeout: 60_000 })
+    // 1) 造一个真实会话（不经过模型，见 seedSession 的注释）
+    const seeded = await seedSession(page, '满多少钱包邮')
 
     // 2) 点「新对话」
     await page.getByTestId('ai-chat-new').click()
@@ -71,10 +114,7 @@ test.describe('AI 客服历史会话', () => {
     await page.getByTestId('ai-chat-fab').click()
     await expect(page.getByTestId('ai-chat-window')).toBeVisible()
 
-    await page.getByPlaceholder(/输入你的问题/).fill('退货要几天才能到账')
-    await page.keyboard.press('Enter')
-    await expect(page.locator('.chat-msg.assistant .msg-bubble').last())
-      .toContainText(/3-5|工作日/, { timeout: 60_000 })
+    await seedSession(page, '退货要几天才能到账')
 
     // 新对话清空
     await page.getByTestId('ai-chat-new').click()
@@ -103,11 +143,8 @@ test.describe('AI 客服历史会话', () => {
     await page.getByTestId('ai-chat-fab').click()
     await expect(page.getByTestId('ai-chat-window')).toBeVisible()
 
-    // 造一个会话
-    await page.getByPlaceholder(/输入你的问题/).fill('怎么转人工客服')
-    await page.keyboard.press('Enter')
-    await expect(page.locator('.chat-msg.assistant .msg-bubble').last())
-      .toContainText(/人工|客服/, { timeout: 60_000 })
+    // 造一个会话（不经过模型）
+    await seedSession(page, '怎么转人工客服')
 
     await page.getByTestId('ai-chat-new').click()
     await settle(page)
