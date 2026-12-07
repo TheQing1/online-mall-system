@@ -1,8 +1,8 @@
 fastapi==0.115.0
-uvicorn[standard]==0.30.0
-sqlalchemy==2.0.35
-pymysql==1.1.1
-alembic==1.13.0
+uvicorn[standard]==0.55.0
+sqlalchemy==2.0.58
+pymysql==1.2.4
+alembic==1.20.1
 # JWT：从 python-jose 换成 PyJWT。
 # python-jose 3.3.0 有 4 条已知 CVE（算法混淆 / 解压型 DoS），而它承担全部认证，
 # 是项目里风险最高的依赖。全仓只有 app/core/security.py 用到它，且只用到
@@ -12,7 +12,7 @@ alembic==1.13.0
 # 2.12 ~ 2.15），换上之后漏洞反而比 python-jose 的 4 条更多——说明「换库」
 # 不等于「更安全」，必须用扫描结果验证。2.15.1 是当前修复最全的版本，0 条。
 pyjwt==2.15.1
-bcrypt==5.0.0
+bcrypt==5.1.0
 python-multipart==0.0.9
 pydantic==2.9.2
 pydantic-settings==2.5.0
@@ -50,7 +50,7 @@ chromadb==1.5.9
 jieba==0.42.1
 rank-bm25==0.2.2
 # 缓存 / 限流 / 分布式锁（Redis 不可用时自动降级，见 app/core/cache.py）
-redis==8.1.0
+redis==8.2.0
 # 可观测性：指标自己实现（见 app/core/metrics.py），只依赖 prometheus_client
 prometheus-client==0.26.0
 # FastAPI 0.115 的约束是 starlette>=0.37.2,<0.39.0；显式钉住避免被别的包
